@@ -53,6 +53,18 @@ def default_instance_path(config_id: str, *, is_local: bool) -> str:
     return _instance_dir(config_id, is_local)
 
 
+def format_hysteria2_userinfo(username_or_credential: str, password: str | None = None) -> str:
+    """Format userinfo for Hysteria 2 URI, keeping only the delimiter ':' unescaped."""
+    from urllib.parse import quote
+
+    if password is not None:
+        return f"{quote(username_or_credential, safe='')}:{quote(password, safe='')}"
+    if ":" in username_or_credential:
+        u, p = username_or_credential.split(":", 1)
+        return f"{quote(u, safe='')}:{quote(p, safe='')}"
+    return quote(username_or_credential, safe="")
+
+
 @dataclass
 class DeployResult:
     client_config: str
@@ -580,7 +592,8 @@ bandwidth:
 {network}    volumes:
       - {json.dumps(path + ":/etc/hysteria")}
 """
-    uri = f"hysteria2://primary%3A{password}@{endpoint_host(host)}:{port}/?insecure=1&sni=bing.com&pinSHA256={pin_sha256}#Hoplyra-HY2"
+    userinfo = format_hysteria2_userinfo("primary", password)
+    uri = f"hysteria2://{userinfo}@{endpoint_host(host)}:{port}/?insecure=1&sni=bing.com&pinSHA256={pin_sha256}#Hoplyra-HY2"
     # The comment keeps the file valid client YAML, while exposing the import URI.
     client = f"""# {uri}
 # Self-signed TLS with SHA-256 certificate pinning for server authenticity.

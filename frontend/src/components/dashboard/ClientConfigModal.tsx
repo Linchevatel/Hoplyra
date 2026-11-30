@@ -397,7 +397,14 @@ function ClientConfigModalContent({
                           variant="secondary"
                           title={t('dashboard.configs.downloadConfig')}
                           onClick={() => {
-                            const ext = liveConfig.protocol === 'openvpn' ? 'ovpn' : liveConfig.protocol === 'xray' ? 'json' : 'conf'
+                            const ext =
+                              liveConfig.protocol === 'openvpn'
+                                ? 'ovpn'
+                                : liveConfig.protocol === 'xray'
+                                  ? 'json'
+                                  : liveConfig.protocol === 'hysteria2' || liveConfig.protocol === 'shadowquic'
+                                    ? 'yaml'
+                                    : 'conf'
                             const blob = new Blob([p.clientConfig], { type: 'text/plain' })
                             const url = URL.createObjectURL(blob)
                             const a = document.createElement('a')

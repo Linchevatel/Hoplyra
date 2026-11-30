@@ -791,8 +791,10 @@ bandwidth:
     broker_host = parsed.netloc.split("@")[-1] if "@" in parsed.netloc else parsed.netloc
     broker_token = parsed.username or "public"
 
+    from hoplyra.protocols import format_hysteria2_userinfo
+
     safe_name = urllib.parse.quote(f"Hoplyra-Realm-{tunnel_name}")
-    safe_auth = urllib.parse.quote(credential, safe="")
+    safe_auth = format_hysteria2_userinfo(credential)
 
     # Standard Hysteria 2 URI with realm parameter
     share_uri = (

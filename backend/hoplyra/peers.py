@@ -236,12 +236,15 @@ def _remove_xray_peer(cfg: dict[str, Any], runner: RemoteRunner, peer_uuid: str)
 
 def _hysteria2_client(base: str, auth: str, name: str) -> str:
     """Replace only client credentials and the URI fragment, preserving TLS settings."""
+    from hoplyra.protocols import format_hysteria2_userinfo
+
     match = re.search(r"hysteria2://[^\s]+", base)
     if not match:
         raise ValueError("Hysteria 2 client URI missing")
     uri = urlsplit(match.group())
     endpoint = uri.netloc.rsplit("@", 1)[-1]
-    new_uri = urlunsplit((uri.scheme, f"{quote(auth, safe='')}@{endpoint}", uri.path, uri.query, quote(name, safe="")))
+    safe_userinfo = format_hysteria2_userinfo(auth)
+    new_uri = urlunsplit((uri.scheme, f"{safe_userinfo}@{endpoint}", uri.path, uri.query, quote(name, safe="")))
     client = base.replace(match.group(), new_uri)
     return re.sub(r"^auth:.*$", lambda _: f"auth: {json.dumps(auth)}", client, flags=re.MULTILINE)
 
