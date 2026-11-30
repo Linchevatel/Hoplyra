@@ -238,7 +238,7 @@ def apply_update_async(target_version: str | None = None) -> dict[str, Any]:
 
         try:
             subprocess.run(["systemctl", "reset-failed", "hoplyra-updater.service"], capture_output=True, timeout=2)
-            cmd = ["systemd-run", "--unit=hoplyra-updater", "--remain-after-exit=no", "--"] + args
+            cmd = ["systemd-run", "--unit=hoplyra-updater", "--collect", "--property=Type=exec", "--"] + args
             res = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
             if res.returncode == 0:
                 launched = True
@@ -248,29 +248,13 @@ def apply_update_async(target_version: str | None = None) -> dict[str, Any]:
             log.warning("systemd-run launch failed: %s", exc)
 
         if not launched:
-            # Re-check in case systemd-run failed due to already running
-            if is_update_in_progress():
-                return {
-                    "ok": False,
-                    "status": "busy",
-                    "message": "Обновление уже выполняется.",
-                }
-            try:
-                subprocess.Popen(
-                    ["setsid"] + args,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    stdin=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
-                launched = True
-            except Exception as exc:
-                log.error("Failed to launch detached update process: %s", exc)
-                return {
-                    "ok": False,
-                    "status": "error",
-                    "message": f"Не удалось запустить процесс обновления: {exc}",
-                }
+            # A new session does not escape the panel's service cgroup.
+            err_detail = res.stderr.strip() if ("res" in locals() and res.stderr) else "systemd-run failed"
+            return {
+                "ok": False,
+                "status": "error",
+                "message": f"Не удалось создать независимый сервис hoplyra-updater: {err_detail}. Запуск в cgroup панели отклонён во избежание принудительного завершения.",
+            }
 
     return {
         "ok": True,

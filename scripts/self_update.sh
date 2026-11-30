@@ -373,6 +373,21 @@ fi
 TARGET_COMMIT=$(git rev-parse "refs/tags/$TARGET_TAG^{commit}")
 echo "Target tag $TARGET_TAG resolved to commit $TARGET_COMMIT"
 
+# Pre-flight working tree verification: ensure checkout will not destroy local changes
+echo "Verifying working tree state before preparing release..."
+DIRTY_TRACKED=$(git status --porcelain -uno)
+if [ -n "$DIRTY_TRACKED" ]; then
+    echo "ERROR: Working tree has uncommitted local changes in tracked files. Aborting update to prevent data loss:" >&2
+    echo "$DIRTY_TRACKED" >&2
+    exit 1
+fi
+
+CHECKOUT_CONFLICTS=$(git read-tree -m -u --dry-run HEAD "$TARGET_COMMIT" 2>&1) || {
+    echo "ERROR: Checking out $TARGET_TAG would conflict with local files. Aborting update to prevent data loss:" >&2
+    echo "$CHECKOUT_CONFLICTS" >&2
+    exit 1
+}
+
 # 2. Stage into an isolated temporary worktree for verification
 STAGE_DIR=$(mktemp -d "/tmp/hoplyra_stage_XXXXXX")
 echo "Creating isolated worktree at $STAGE_DIR for tag $TARGET_TAG..."
