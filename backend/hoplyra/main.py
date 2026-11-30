@@ -745,7 +745,7 @@ def settings_db_backup() -> FileResponse:
         backup_path = create_db_backup()
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:
         raise HTTPException(status_code=500, detail=f"Backup failed: {exc}") from exc
     return FileResponse(
         backup_path,
@@ -763,7 +763,7 @@ def settings_db_restore(body: RestoreBackupRequest) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:
         raise HTTPException(status_code=500, detail=f"Restore failed: {exc}") from exc
     try:
         metrics_cache.refresh()
@@ -786,7 +786,7 @@ async def settings_db_restore_upload(file: UploadFile = File(...)) -> dict[str, 
         pre_restore, restored = restore_db_backup(uploaded)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:
         raise HTTPException(status_code=500, detail=f"Restore failed: {exc}") from exc
     try:
         metrics_cache.refresh()
