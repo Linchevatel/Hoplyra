@@ -1,21 +1,19 @@
-"""Server censor & reachability verification module (Precise RKN Registry + RU Outbound Probe).
+"""Server censor & reachability verification module (Precise RKN Registry + RU Reachability).
 
 1. Offline Exact Registry Check:
    - Level A (Exact Match): IP is explicitly in RKN exact list (ip.lst) or whole subnet list (subnet.lst).
      -> rknBlocked = True, rknExact = True
    - Level B (Neighborhood /24 Warning): Another IP in the same /24 is in RKN list, but this IP itself is NOT blocked.
      -> rknBlocked = False, rknExact = False, rknSubnetNeighbor = "x.x.x.0/24"
-2. Outbound Probe: Target VPS verifies connectivity to reference Russian infrastructure:
-   - 77.88.8.8:53 (Yandex DNS)
-   - 77.88.55.242:443 (ya.ru)
-   - 87.240.129.133:443 (vk.com)
+2. Inbound reachability from Russia via an external checker.
 """
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import ipaddress
+import json
+import math
 import logging
 import socket
 import threading
@@ -24,8 +22,6 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-
-from hoplyra.remote import RemoteRunner
 
 log = logging.getLogger("hoplyra.censor_check")
 
@@ -347,74 +343,42 @@ def is_ip_in_rkn_registry(host: str, cache_dir: Path | None = None) -> tuple[boo
         return False, False, None, resolved_ips
 
 
-_REMOTE_PROBE_SCRIPT = """
-import socket, time, json
-
-targets = [
-    ("77.88.8.8", 53, "Yandex DNS"),
-    ("77.88.55.242", 443, "ya.ru"),
-    ("87.240.129.133", 443, "vk.com")
-]
-
-results = []
-for host, port, name in targets:
-    t0 = time.time()
+def probe_ru_reachability(host: str, port: int) -> tuple[str, int | None, list[dict[str, Any]]]:
+    request = urllib.request.Request(
+        "https://neurocat.pro/api/check",
+        data=json.dumps({"target": host, "port": port, "force_refresh": False, "mode": "extended"}).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
     try:
-        s = socket.create_connection((host, port), timeout=2.5)
-        s.close()
-        ms = round((time.time() - t0) * 1000)
-        results.append({"target": f"{name} ({host}:{port})", "ok": True, "latencyMs": ms})
-    except Exception as e:
-        results.append({"target": f"{name} ({host}:{port})", "ok": False, "latencyMs": None, "error": str(e)})
-
-print(json.dumps(results))
-"""
-
-
-def probe_ru_reachability(runner: RemoteRunner) -> tuple[str, int | None, list[dict[str, Any]]]:
-    """Probe connectivity from target VPS to Russian network infrastructure."""
-    b64_script = base64.b64encode(_REMOTE_PROBE_SCRIPT.strip().encode("utf-8")).decode("ascii")
-    cmd = f"python3 -c \"import base64; exec(base64.b64decode('{b64_script}').decode())\""
-
-    try:
-        ret = runner.run(cmd, timeout=8)
-        if isinstance(ret, tuple):
-            code, stdout, stderr = ret
-            out = stdout if code == 0 else ""
-            if not out.strip() and stderr.strip():
-                raise RuntimeError(stderr.strip()[:200])
+        with urllib.request.urlopen(request, timeout=30) as response:
+            report = json.loads(response.read(2 * 1024 * 1024))
+        verdict = report["verdict_code"]
+        summary = report["summary_ru"]
+        rtt = summary.get("avg_rtt_ms")
+        latency = round(rtt) if type(rtt) in (int, float) and math.isfinite(rtt) and rtt >= 0 else None
+        if verdict in ("BLOCKED_RU_BAN", "BLOCKED_RU_RESET", "BLOCKED_DPI_SNI", "BLOCKED_DPI_HOST"):
+            status = "blocked"
+        elif verdict == "BLOCKED_RU_PARTIAL":
+            status = "degraded"
+        elif verdict == "AVAILABLE":
+            status = "ok"
         else:
-            out = str(ret)
-        import json
-        details = json.loads(out.strip())
-    except Exception as exc:
-        log.warning("Failed probing RU reachability on %s: %s", runner.target.host, exc)
-        return "unknown", None, [{"target": "probe", "ok": False, "error": str(exc)}]
-
-    successes = [d for d in details if d.get("ok")]
-    if not successes:
-        return "blocked", None, details
-
-    latencies = [d["latencyMs"] for d in successes if d.get("latencyMs") is not None]
-    avg_latency = round(sum(latencies) / len(latencies)) if latencies else None
-
-    if len(successes) == len(details):
-        status = "degraded" if avg_latency and avg_latency > 250 else "ok"
-    else:
-        status = "degraded"
-
-    return status, avg_latency, details
+            status = "unknown"
+        return status, latency, []
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, OverflowError):
+        return "unknown", None, []
 
 
 def check_server_censor(
     server_id: str,
     host: str,
-    runner: RemoteRunner,
+    port: int,
     cache_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Perform exact 2-tier check: RKN exact list + neighbor detection + live outbound RU probe."""
+    """Perform exact 2-tier check: RKN exact list + neighbor detection + live inbound RU check."""
     exact_blocked, neighbor_warn, matched_subnet, resolved_ips = is_ip_in_rkn_registry(host, cache_dir)
-    ru_reachability, avg_latency, details = probe_ru_reachability(runner)
+    ru_reachability, avg_latency, details = probe_ru_reachability(host, port)
 
     checked_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     result = {

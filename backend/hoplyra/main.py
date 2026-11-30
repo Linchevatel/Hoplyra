@@ -1120,9 +1120,7 @@ def ping_server(server_id: str) -> dict[str, Any]:
 def censor_check_server(server_id: str) -> dict[str, Any]:
     from hoplyra.censor_check import check_server_censor
     row = _get_server_row(server_id)
-    target = _server_target(row)
-    runner = RemoteRunner(target)
-    result = check_server_censor(server_id, row["host"], runner, cache_dir=DATA_DIR)
+    result = check_server_censor(server_id, row["host"], row["port"], cache_dir=DATA_DIR)
     return {"serverId": server_id, "host": row["host"], **result}
 
 
@@ -1139,9 +1137,7 @@ def censor_check_all_servers() -> dict[str, Any]:
     def _check(r: Any):
         sid = r["id"]
         try:
-            target = _server_target(r)
-            runner = RemoteRunner(target)
-            res = check_server_censor(sid, r["host"], runner, cache_dir=DATA_DIR)
+            res = check_server_censor(sid, r["host"], r["port"], cache_dir=DATA_DIR)
             results[sid] = res
         except Exception as exc:
             results[sid] = {"error": str(exc), "rknBlocked": False, "ruReachability": "unknown"}
