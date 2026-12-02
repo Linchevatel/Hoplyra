@@ -12,9 +12,9 @@ from typing import Any
 from cryptography.hazmat.primitives.asymmetric import x25519
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat
 
-REALITY_DEST = "swdist.apple.com:443"
-REALITY_SERVER_NAMES = ["swdist.apple.com", "updates.cdn-apple.com", "gateway.icloud.com"]
-REALITY_SERVER_NAME = "swdist.apple.com"
+REALITY_DEST = "kernel.org:443"
+REALITY_SERVER_NAMES = ["kernel.org", "www.kernel.org", "git.kernel.org"]
+REALITY_SERVER_NAME = "kernel.org"
 REALITY_FINGERPRINT = "chrome"
 DEFAULT_FRAGMENT_SETTINGS = {
     "tcp": [
@@ -183,6 +183,7 @@ def build_reality_vless_inbound(
     *,
     port: int = 443,
     server_names: list[str] | None = None,
+    dest: str | None = None,
 ) -> dict[str, Any]:
     names = server_names or list(REALITY_SERVER_NAMES)
     return {
@@ -199,7 +200,7 @@ def build_reality_vless_inbound(
             "security": "reality",
             "realitySettings": {
                 "show": False,
-                "dest": REALITY_DEST,
+                "dest": dest or REALITY_DEST,
                 "xver": 0,
                 "serverNames": names,
                 "privateKey": private_key,
@@ -343,6 +344,8 @@ def build_bypass_server_config(
     short_id: str,
     *,
     port: int = 443,
+    dest: str | None = None,
+    server_names: list[str] | None = None,
 ) -> dict[str, Any]:
     return {
         "log": {"loglevel": "warning"},
@@ -350,7 +353,16 @@ def build_bypass_server_config(
             "servers": ["1.1.1.1", "8.8.8.8"],
             "queryStrategy": "UseIPv4",
         },
-        "inbounds": [build_reality_vless_inbound(vless_uuid, private_key, short_id, port=port)],
+        "inbounds": [
+            build_reality_vless_inbound(
+                vless_uuid,
+                private_key,
+                short_id,
+                port=port,
+                server_names=server_names,
+                dest=dest,
+            )
+        ],
         "outbounds": [
             {
                 "protocol": "freedom",
@@ -382,9 +394,22 @@ def rebuild_bypass_bundle_from_secrets(
     short_id: str,
     port: int = 443,
     name: str | None = None,
+    dest: str | None = None,
+    server_names: list[str] | None = None,
+    server_name: str | None = None,
 ) -> tuple[dict[str, Any], str, dict[str, Any]]:
     remark = name or f"Hoplyra-{config_id[:8]}"
-    server_cfg = build_bypass_server_config(vless_uuid, private_key, short_id, port=port)
+    resolved_names = [s for s in (server_names or []) if isinstance(s, str) and s] or list(REALITY_SERVER_NAMES)
+    resolved_dest = dest or REALITY_DEST
+    resolved_server_name = server_name or resolved_names[0] or REALITY_SERVER_NAME
+    server_cfg = build_bypass_server_config(
+        vless_uuid,
+        private_key,
+        short_id,
+        port=port,
+        dest=resolved_dest,
+        server_names=resolved_names,
+    )
     client_cfg = build_bypass_client_config(
         server_host,
         vless_uuid,
@@ -392,6 +417,7 @@ def rebuild_bypass_bundle_from_secrets(
         short_id,
         port=port,
         remark=remark,
+        server_name=resolved_server_name,
     )
     vless_uri = build_vless_reality_uri(
         vless_uuid,
@@ -400,6 +426,7 @@ def rebuild_bypass_bundle_from_secrets(
         short_id,
         port=port,
         remark=remark,
+        server_name=resolved_server_name,
     )
     client_text = json.dumps(client_cfg, indent=2, ensure_ascii=False) + "\n"
     meta = bypass_meta_from_keys(
@@ -408,6 +435,8 @@ def rebuild_bypass_bundle_from_secrets(
         short_id=short_id,
         port=port,
         vless_uri=vless_uri,
+        server_name=resolved_server_name,
+        dest=resolved_dest,
     )
     return server_cfg, client_text, meta
 
@@ -432,6 +461,16 @@ def extract_server_reality_secrets(server_cfg: dict[str, Any]) -> tuple[str, str
     return vless_uuid, private_key, short_id
 
 
+def extract_server_reality_targets(server_cfg: dict[str, Any]) -> tuple[str | None, list[str] | None]:
+    inbound = find_reality_vless_inbound(server_cfg)
+    reality = inbound.get("streamSettings", {}).get("realitySettings", {})
+    raw_dest = reality.get("dest")
+    dest = raw_dest.strip() if isinstance(raw_dest, str) and raw_dest.strip() else None
+    raw_names = reality.get("serverNames") or []
+    server_names = [s.strip() for s in raw_names if isinstance(s, str) and s.strip()]
+    return dest, (server_names or None)
+
+
 def find_reality_vless_inbound(server_cfg: dict[str, Any]) -> dict[str, Any]:
     for inbound in server_cfg.get("inbounds", []):
         if inbound.get("protocol") != "vless":
@@ -448,16 +487,20 @@ def patch_reality_inbound(inbound: dict[str, Any]) -> dict[str, Any]:
     stream["security"] = "reality"
     reality = stream.setdefault("realitySettings", {})
     reality["show"] = False
-    reality["dest"] = REALITY_DEST
+    existing_dest = reality.get("dest")
+    if not isinstance(existing_dest, str) or not existing_dest.strip():
+        reality["dest"] = REALITY_DEST
     reality["xver"] = 0
-    reality["serverNames"] = list(REALITY_SERVER_NAMES)
+    existing_names = [s.strip() for s in (reality.get("serverNames") or []) if isinstance(s, str) and s.strip()]
+    reality["serverNames"] = existing_names or list(REALITY_SERVER_NAMES)
     inbound["sniffing"] = {
         "enabled": True,
         "destOverride": ["http", "tls", "quic"],
     }
     clients = inbound.setdefault("settings", {}).setdefault("clients", [])
-    if clients and "flow" not in clients[0]:
-        clients[0]["flow"] = "xtls-rprx-vision"
+    for client in clients:
+        if isinstance(client, dict) and "flow" not in client:
+            client["flow"] = "xtls-rprx-vision"
     return inbound
 
 
@@ -468,6 +511,8 @@ def bypass_meta_from_keys(
     short_id: str,
     port: int = 443,
     vless_uri: str | None = None,
+    server_name: str | None = None,
+    dest: str | None = None,
 ) -> dict[str, Any]:
     meta: dict[str, Any] = {
         "vlessUuid": vless_uuid,
@@ -475,8 +520,8 @@ def bypass_meta_from_keys(
         "xrayBypass": True,
         "realityPublicKey": public_key,
         "realityShortId": short_id,
-        "realityServerName": REALITY_SERVER_NAME,
-        "realityDest": REALITY_DEST,
+        "realityServerName": server_name or REALITY_SERVER_NAME,
+        "realityDest": dest or REALITY_DEST,
         "realityFingerprint": REALITY_FINGERPRINT,
         "xrayRuHardening": True,
     }

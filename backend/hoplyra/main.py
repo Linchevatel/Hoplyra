@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import shlex
 import sys
 import threading
 import time
@@ -1467,6 +1468,7 @@ def restart_config(config_id: str) -> dict[str, Any]:
 def repair_xray_bypass_config(config_id: str) -> dict[str, Any]:
     from hoplyra.xray_bypass import (
         extract_server_reality_secrets,
+        extract_server_reality_targets,
         find_reality_vless_inbound,
         patch_reality_inbound,
         public_key_from_private,
@@ -1492,12 +1494,20 @@ def repair_xray_bypass_config(config_id: str) -> dict[str, Any]:
     try:
         server_cfg = json.loads(out)
         vless_uuid, private_key, short_id = extract_server_reality_secrets(server_cfg)
+        existing_dest, existing_server_names = extract_server_reality_targets(server_cfg)
     except (KeyError, IndexError, json.JSONDecodeError) as exc:
         raise HTTPException(500, f"Некорректный server config: {exc}") from exc
 
+    inbound = find_reality_vless_inbound(server_cfg)
     public_key = meta.get("realityPublicKey") or public_key_from_private(private_key)
-    port = int(meta.get("listenPort") or 443)
+    port = int(meta.get("listenPort") or inbound.get("port") or 443)
     remark = f"Chain-{_chain_tag(config_id)}" if meta.get("chain") else None
+    meta_server_name = meta.get("realityServerName")
+    existing_server_name = (
+        meta_server_name
+        if isinstance(meta_server_name, str) and existing_server_names and meta_server_name in existing_server_names
+        else (existing_server_names[0] if existing_server_names else None)
+    )
     new_server, client_text, new_meta = rebuild_bypass_bundle_from_secrets(
         row["host"],
         config_id,
@@ -1507,19 +1517,157 @@ def repair_xray_bypass_config(config_id: str) -> dict[str, Any]:
         short_id=short_id,
         port=port,
         name=remark,
+        dest=existing_dest,
+        server_names=existing_server_names,
+        server_name=existing_server_name,
     )
 
     if meta.get("chain"):
-        inbound = find_reality_vless_inbound(server_cfg)
         patch_reality_inbound(inbound)
-        runner.upload_text(config_path, json.dumps(server_cfg, indent=2))
+        updated_config_text = json.dumps(server_cfg, indent=2)
     else:
-        runner.upload_text(config_path, json.dumps(new_server, indent=2))
+        existing_clients = inbound.get("settings", {}).get("clients")
+        if existing_clients:
+            new_inbound = find_reality_vless_inbound(new_server)
+            new_inbound.setdefault("settings", {})["clients"] = existing_clients
+            patch_reality_inbound(new_inbound)
+        updated_config_text = json.dumps(new_server, indent=2)
 
-    container = cfg["container_name"] or (
-        f"cv-xentry-{config_id[:8]}" if meta.get("chain") else f"cv-xray-{config_id[:8]}"
-    )
-    runner.run(f"podman restart {container} 2>/dev/null || podman restart cv-xentry-{config_id[:8]} 2>/dev/null || true")
+    if cfg["container_name"]:
+        container = cfg["container_name"]
+    elif meta.get("chain"):
+        primary = f"cv-xentry-{_chain_tag(config_id)}"
+        legacy = f"cv-xentry-{config_id[:8]}"
+        rc_exists, _, exists_err = runner.run(f"podman container exists {shlex.quote(primary)}", timeout=15)
+        if rc_exists == 0:
+            container = primary
+        elif rc_exists == 1:
+            if legacy != primary:
+                rc_legacy, _, legacy_err = runner.run(f"podman container exists {shlex.quote(legacy)}", timeout=15)
+                if rc_legacy == 0:
+                    container = legacy
+                elif rc_legacy == 1:
+                    raise HTTPException(500, f"Контейнер {primary} (и {legacy}) не найден")
+                else:
+                    detail = (legacy_err or "").strip() or f"exit {rc_legacy}"
+                    raise HTTPException(500, f"Не удалось проверить контейнер {legacy}: {detail}")
+            else:
+                raise HTTPException(500, f"Контейнер {primary} не найден")
+        else:
+            detail = (exists_err or "").strip() or f"exit {rc_exists}"
+            raise HTTPException(500, f"Не удалось проверить контейнер {primary}: {detail}")
+    else:
+        container = f"cv-xray-{config_id[:8]}"
+
+    inspect_cmd = f"podman inspect -f '{{{{.State.Status}}}} {{{{.State.StartedAt}}}}' {shlex.quote(container)}"
+    try:
+        rc_pre, pre_out, pre_err = runner.run(inspect_cmd, timeout=15)
+    except Exception as exc:
+        raise HTTPException(500, f"Не удалось проверить состояние контейнера {container}: {exc}") from exc
+    if rc_pre != 0:
+        detail = (pre_err or "").strip() or f"exit {rc_pre}"
+        raise HTTPException(500, f"Не удалось проверить состояние контейнера {container}: {detail}")
+    pre_parts = pre_out.strip().splitlines()[0].split(None, 1) if pre_out.strip() else []
+    if len(pre_parts) < 2 or not pre_parts[1].strip():
+        raise HTTPException(500, f"Не удалось получить время запуска контейнера {container}")
+    pre_status, pre_started_at = pre_parts[0].lower(), pre_parts[1].strip()
+
+    orig_bytes = out.encode("utf-8")
+    new_bytes = updated_config_text.encode("utf-8")
+    try:
+        runner.upload_text(config_path, updated_config_text)
+    except Exception as exc:
+        try:
+            actual_bytes = RemoteRunner(_server_target(row)).read_bytes(config_path)
+        except Exception as verify_exc:
+            raise HTTPException(
+                500,
+                f"Состояние {config_name} на сервере не подтверждено после сбоя загрузки: "
+                f"{verify_exc} (ошибка загрузки: {exc})",
+            ) from exc
+        if actual_bytes == new_bytes:
+            log.info("Verified %s already contains updated config after ambiguous upload error: %s", config_path, exc)
+        elif actual_bytes == orig_bytes:
+            raise HTTPException(
+                500,
+                f"Не удалось записать {config_name} на сервере (исходный файл не изменён): {exc}",
+            ) from exc
+        else:
+            raise HTTPException(
+                500,
+                f"Состояние {config_name} на сервере не подтверждено после сбоя загрузки: "
+                f"содержимое отличается от исходного и нового (ошибка загрузки: {exc})",
+            ) from exc
+
+    def _restore_original_config(reason: str) -> str:
+        try:
+            runner.upload_text(config_path, out)
+            return ""
+        except Exception as restore_exc:
+            log.warning("Failed restoring %s after %s: %s", config_path, reason, restore_exc)
+            try:
+                actual_after = RemoteRunner(_server_target(row)).read_bytes(config_path)
+            except Exception as verify_exc:
+                return f"; состояние {config_name} при откате не подтверждено: {verify_exc}"
+            if actual_after == orig_bytes:
+                return ""
+            return f"; откат {config_name} не подтверждён (исходный файл не восстановлен)"
+
+    restart_ambiguous_exc: Exception | None = None
+    restart_ambiguous_reason: str | None = None
+    rc = 1
+    restart_err = ""
+    try:
+        rc, _, restart_err = runner.run(f"podman restart {shlex.quote(container)}", timeout=45)
+        if rc == -1:
+            detail = (restart_err or "").strip()
+            restart_ambiguous_reason = f"канал SSH закрылся без кода завершения (rc=-1{f': {detail}' if detail else ''})"
+    except Exception as exc:
+        restart_ambiguous_exc = exc
+        restart_ambiguous_reason = str(exc)
+
+    if restart_ambiguous_reason is not None:
+        try:
+            rc_post, post_out, post_err = RemoteRunner(_server_target(row)).run(inspect_cmd, timeout=15)
+        except Exception as verify_exc:
+            raise HTTPException(
+                500,
+                f"Исход перезапуска контейнера {container} не подтверждён после обрыва связи: "
+                f"{verify_exc} (ошибка перезапуска: {restart_ambiguous_reason})",
+            ) from (restart_ambiguous_exc or verify_exc)
+        if rc_post != 0:
+            verify_detail = (post_err or "").strip() or f"exit {rc_post}"
+            raise HTTPException(
+                500,
+                f"Исход перезапуска контейнера {container} не подтверждён после обрыва связи: "
+                f"{verify_detail} (ошибка перезапуска: {restart_ambiguous_reason})",
+            ) from restart_ambiguous_exc
+        post_parts = post_out.strip().splitlines()[0].split(None, 1) if post_out.strip() else []
+        if len(post_parts) < 2 or not post_parts[1].strip():
+            raise HTTPException(
+                500,
+                f"Исход перезапуска контейнера {container} не подтверждён: некорректный ответ inspect "
+                f"(ошибка перезапуска: {restart_ambiguous_reason})",
+            ) from restart_ambiguous_exc
+        post_status, post_started_at = post_parts[0].lower(), post_parts[1].strip()
+        if post_status == "running" and post_started_at != pre_started_at:
+            log.info(
+                "Verified container %s restarted (%s -> %s) after ambiguous restart outcome: %s",
+                container, pre_started_at, post_started_at, restart_ambiguous_reason,
+            )
+            rc = 0
+        else:
+            raise HTTPException(
+                500,
+                f"Исход перезапуска контейнера {container} не подтверждён "
+                f"(статус: {post_status}, время запуска: {post_started_at}, ожидалось изменение с {pre_started_at}; "
+                f"ошибка перезапуска: {restart_ambiguous_reason})",
+            ) from restart_ambiguous_exc
+
+    if rc != 0:
+        restore_note = _restore_original_config("restart error")
+        detail = (restart_err or "").strip() or f"exit {rc}"
+        raise HTTPException(500, f"Не удалось перезапустить контейнер {container}: {detail}{restore_note}")
 
     merged_meta = {**meta, **new_meta}
     with connect() as conn:

@@ -3,7 +3,9 @@ from __future__ import annotations
 import io
 import ipaddress
 import os
+import posixpath
 import re
+import secrets
 import shlex
 import shutil
 import socket
@@ -400,6 +402,10 @@ def format_command_for_log(cmd: str) -> str:
     return cleaned
 
 
+class UploadOutcomeUnknownError(OSError):
+    """Raised when an atomic rename outcome could not be confirmed due to connection/channel failure."""
+
+
 class RemoteRunner:
     def __init__(self, target: ServerTarget) -> None:
         self.target = target
@@ -467,29 +473,91 @@ class RemoteRunner:
         assert last_exc is not None
         raise last_exc
 
-    def upload_text(self, remote_path: str, content: str, mode: int = 0o600) -> None:
-        filename = remote_path.rsplit("/", 1)[-1]
-        publish_current(f"Writing configuration {filename} ({len(content)} bytes)", stage="config")
+    def read_bytes(self, remote_path: str) -> bytes:
         if self.target.is_local:
-            from pathlib import Path
-
-            p = Path(remote_path)
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(content, encoding="utf-8")
-            p.chmod(mode)
-            return
-
-        parent = remote_path.rsplit("/", 1)[0]
+            return Path(remote_path).read_bytes()
         with ssh_client(self.target) as client:
             sftp = client.open_sftp()
             try:
-                sftp.stat(parent)
-            except FileNotFoundError:
-                mkdir_remote(self, parent)
-            with sftp.file(remote_path, "w") as f:
-                f.write(content)
-            sftp.chmod(remote_path, mode)
-            sftp.close()
+                with sftp.file(remote_path, "rb") as f:
+                    return f.read()
+            finally:
+                sftp.close()
+
+    def upload_text(self, remote_path: str, content: str, mode: int = 0o600) -> None:
+        filename = remote_path.rsplit("/", 1)[-1]
+        expected_bytes = content.encode("utf-8")
+        publish_current(f"Writing configuration {filename} ({len(content)} bytes)", stage="config")
+        if self.target.is_local:
+            p = Path(remote_path)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path: str | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="wb",
+                    dir=p.parent,
+                    prefix=f".{filename}.tmp.",
+                    delete=False,
+                ) as f:
+                    tmp_path = f.name
+                    f.write(expected_bytes)
+                    f.flush()
+                if Path(tmp_path).read_bytes() != expected_bytes:
+                    raise OSError(f"Uploaded temp file verification failed for {remote_path}")
+                if mode != 0o600:
+                    os.chmod(tmp_path, mode)
+                os.replace(tmp_path, p)
+            except Exception:
+                if tmp_path:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+                raise
+            return
+
+        parent = posixpath.dirname(remote_path)
+        tmp_name = f".{filename}.tmp.{secrets.token_hex(8)}"
+        tmp_remote_path = posixpath.join(parent, tmp_name) if parent else tmp_name
+        rename_submitted = False
+        with ssh_client(self.target) as client:
+            sftp = client.open_sftp()
+            try:
+                if parent:
+                    try:
+                        sftp.stat(parent)
+                    except FileNotFoundError:
+                        mkdir_remote(self, parent)
+                try:
+                    with sftp.file(tmp_remote_path, "wx") as f:
+                        sftp.chmod(tmp_remote_path, 0o600)
+                        f.write(expected_bytes)
+                        f.flush()
+                    # Paramiko SFTPFile._close() swallows IOError/EOFError from CMD_CLOSE;
+                    # re-read after closing to verify integrity before publishing.
+                    with sftp.file(tmp_remote_path, "rb") as vf:
+                        actual_bytes = vf.read()
+                    if actual_bytes != expected_bytes:
+                        raise OSError(
+                            f"Uploaded temp file verification failed for {remote_path}: "
+                            f"expected {len(expected_bytes)} bytes, got {len(actual_bytes)}"
+                        )
+                    if mode != 0o600:
+                        sftp.chmod(tmp_remote_path, mode)
+                    rename_submitted = True
+                    sftp.posix_rename(tmp_remote_path, remote_path)
+                except Exception as exc:
+                    try:
+                        sftp.remove(tmp_remote_path)
+                    except Exception:
+                        pass
+                    if rename_submitted:
+                        raise UploadOutcomeUnknownError(
+                            f"Atomic rename outcome unknown for {remote_path}: {exc}"
+                        ) from exc
+                    raise
+            finally:
+                sftp.close()
 
     def upload_file(self, remote_path: str, local_path: Path | str, *, mode: int = 0o600) -> None:
         src = Path(local_path)
